@@ -2,8 +2,10 @@
 #include <err.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <stdint.h>
 
-#define BOARD_MAXCELLS 256
+#define BOARD_MAXCELLS 256 //needs to be power of 2
+#define PACK_MAXSIZE (BOARD_MAXCELLS / 8)
 #define BOARD_SIZE (BOARD_MAXCELLS * 3 + 2)
 #define MAX_PIECES 16
 
@@ -20,6 +22,7 @@ struct board_descr {
     int width;
     int ul;
     int lr;
+    int bcount; //number of blocks
     int off[BOARD_MAXCELLS]; //piece block descriptions by offsets
     int offstart[MAX_PIECES]; //start of piece in offset array
 };
@@ -27,7 +30,7 @@ struct board_descr {
 struct board {
     struct board_descr *descr;
     int cells[BOARD_SIZE];
-    int piece[BOARD_MAXCELLS]; //piece names TODO: why does Knuth have two of those?
+    int piece[BOARD_MAXCELLS]; //piece names
     int place[BOARD_MAXCELLS]; //top-left position of block
 };
 
@@ -36,7 +39,7 @@ static inline void boardover(void) {
 }
 
 int fill_board(struct board *board, const char *layout) {
-    const struct board_descr *descr = board->descr;
+    struct board_descr *descr = board->descr;
     for (int i = 0; i < descr->ul; ++i)
         board->cells[i] = BOUNDARY;
     for (int i = descr->ul; i <= descr->lr; ++i)
@@ -73,7 +76,9 @@ int fill_board(struct board *board, const char *layout) {
         }
         ++i;
     }
+    if (bcount == 0) return -3;
     for (; i <= descr->lr; ++i) if (board->cells[i] < 0) board->cells[i] = 0;
+    descr->bcount = bcount;
     return conflicts;
 }
 
@@ -100,6 +105,103 @@ void print_board(const struct board *board) {
         }
         putc('\n', stdout);
     }
+}
+
+void fill_board_and_print(struct board *board, const char *layout) {
+    int conflicts = fill_board(board, scratchbuf);
+    print_board(board);
+    if (conflicts) {
+        switch (conflicts) {
+            case -1: errx(1, "Your board wasn't big enough\n");
+            case -2: errx(1, "The configuration contains an illegal character\n");
+            case -3: errx(1, "The puzzle doesn't have any pieces!\n");
+            default: errx(1, "You overfilled %d cells!\n", conflicts);
+        }
+    }
+}
+
+int pack(struct board *board, uint32_t dest[PACK_MAXSIZE]) {
+    int *off = board->descr->off;
+    int xcells[BOARD_SIZE] = {0};
+    uint32_t acc = 0;
+    int shift = 28;
+    int bcount, i, j;
+    for (j = 0, i = board->descr->ul, bcount = board->descr->bcount; bcount; ++i) {
+        if (board->cells[i] >= OBSTACLE || xcells[i]) continue;
+        int t = board->piece[board->cells[i]];
+        if (t) {
+            --bcount;
+            acc += t << shift;
+            for (int k = board->descr->offstart[t]; off[k]; ++k)
+                xcells[i + off[k]] = 1;
+        }
+        if (!shift) {
+            shift = 28;
+            dest[j++] = acc;
+            acc = 0;
+        } else {
+            shift -= 4;
+        }
+    }
+    if (shift != 28) dest[j++] = acc;
+    return j;
+}
+
+int unpack(struct board *board, uint32_t from[PACK_MAXSIZE]) {
+    int *off = board->descr->off;
+    int xcells[BOARD_SIZE] = {0};
+    uint32_t acc = 0;
+    int shift = 0;
+    int bcount, i, j;
+    for (j = 0, i = board->descr->ul, bcount = board->descr->bcount; bcount; ++i) {
+        if (board->cells[i] >= OBSTACLE || xcells[i]) continue;
+        if (!shift) {
+            acc = from[j++];
+            shift = 28;
+        } else {
+            shift -= 4;
+        }
+        int t = (acc >> shift) & 0xf;
+        if (t) {
+            board->cells[i] = bcount;
+            board->piece[bcount] = t;
+            board->place[bcount] = i;
+            int offset;
+            for (int k = board->descr->offstart[t]; (offset = off[k]); ++k) {
+                xcells[i + offset] = 1;
+                board->cells[i + offset] = bcount;
+            }
+            --bcount;
+        } else {
+            board->cells[i] = 0;
+        }
+    }
+    for (; i <= board->descr->lr; ++i) 
+        if (board->cells[i] < OBSTACLE && !xcells[i])
+            board->cells[i] = 0;
+    return j;
+}
+
+void test_pack_unpack(struct board *board, struct board *aboard) {
+    uint32_t config[PACK_MAXSIZE];
+    uint32_t aconfig[PACK_MAXSIZE];
+    int ret = pack(board, config);
+    printf("%i\n", ret);
+    assert(ret == 2);
+    assert(config[0] == 0x12000000);
+    assert(config[1] == 0x00033000);
+    ret = pack(aboard, aconfig);
+    assert(ret == 2);
+    assert(aconfig[0] == 0x00000033);
+    assert(aconfig[1] == 0x00100200);
+    ret = unpack(board, aconfig);
+    assert(ret == 2);
+    puts("\nstart board");
+    print_board(board);
+    ret = unpack(aboard, config);
+    assert(ret == 2);
+    puts("\nend board");
+    print_board(aboard);
 }
 
 int main(int argc, char *argv[]) {
@@ -168,10 +270,26 @@ offsets_done:
             if (curo >= BOARD_MAXCELLS) boardover();
         }
     }
+
     struct board board, aboard;
     board.descr = aboard.descr = &descr;
-    int ret = fill_board(&board, scratchbuf);
-    printf("fill_board(): %i\n\n", ret);
-    print_board(&board);
-    //TODO: debug this shit
+    puts("Starting configuration:");
+    fill_board_and_print(&board, scratchbuf);
+
+    fgets(scratchbuf, sizeof(scratchbuf), stdin);
+    puts("\nStopping configuration");
+    fill_board_and_print(&aboard, scratchbuf);
+
+    int balance[MAX_PIECES] = {0};
+    for (int i = descr.ul; i <= descr.lr; ++i) {
+        if ((board.cells[i] == OBSTACLE) != (aboard.cells[i] == OBSTACLE))
+            errx(1, "The dead cells (x's) are in different places!\n");
+        if (board.cells[i] < OBSTACLE) {
+            ++balance[board.piece[board.cells[i]]];
+            --balance[aboard.piece[aboard.cells[i]]];
+        }
+    }
+    for (int i = 0; i < MAX_PIECES; ++i) 
+        if (balance[i]) 
+            errx(1, "Wrong number of pieces in the stopping configuration!\n");
 }
