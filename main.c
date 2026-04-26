@@ -3,16 +3,20 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #define BOARD_MAXCELLS 256 //needs to be power of 2
 #define PACK_MAXSIZE (BOARD_MAXCELLS / 8)
 #define BOARD_SIZE (BOARD_MAXCELLS * 3 + 2)
 #define MAX_PIECES 16
+#define HASH_SIZE (1 << 13) //needs to be power of 2
+#define MEM_SIZE (1 << 25)
 
 #define BOUNDARY 999999
 #define OBSTACLE 999998
 
 #define cell(j, k) (board->cells[board->descr->ul + (j) * board->descr->width + (k)])
+#define hashcode(x) (x) //TODO:
 
 char scratchbuf[1024];
 
@@ -32,6 +36,20 @@ struct board {
     int cells[BOARD_SIZE];
     int piece[BOARD_MAXCELLS]; //piece names
     int place[BOARD_MAXCELLS]; //top-left position of block
+};
+
+//has to be on heap
+struct solver {
+    uint32_t start[PACK_MAXSIZE];
+    uint32_t goal[PACK_MAXSIZE];
+    uint32_t goalhash;
+    uint64_t hash[HASH_SIZE];
+    uint32_t pos[MEM_SIZE + PACK_MAXSIZE + 1]; //currently known config packets
+    uint64_t cutoff;
+    uint64_t curpos;
+    uint64_t source;
+    uint64_t newconfigs;
+    uint64_t maxpos;
 };
 
 static inline void boardover(void) {
@@ -182,6 +200,48 @@ int unpack(struct board *board, uint32_t from[PACK_MAXSIZE]) {
     return j;
 }
 
+void print_config(uint32_t config[], int n) {
+    register int j,t;
+    for(j= 0;j<n-1;j++)printf("%08x",config[j]);
+    for(t= config[n-1],j= 8;(t&0xf)==0;j--)t>>= 4;
+    printf("%0*x",j,t);
+}
+
+int hashin(struct board *board, struct solver *s) {
+    static uint32_t config[PACK_MAXSIZE];
+    int n = pack(board, config);
+    uint32_t h = hashcode(config[0]);
+    for (int i = 1; i < n; ++i) h ^= hashcode(config[i]);
+    h &= HASH_SIZE - 1;
+    if (s->hash[h] >= s->cutoff) {
+        int32_t bound = s->hash[h] - s->cutoff;
+        for (uint32_t p = s->hash[h];
+                bound >= 0;
+                p = (p - s->pos[p]) & (MEM_SIZE - 1), bound -= s->pos[p])
+        {
+            for (int i = 0; i < n; ++i) if (config[i] != s->pos[p + 2 + i]) continue;
+            return 0;
+        }
+    }
+    uint32_t p = s->curpos & (MEM_SIZE - 1);
+    s->pos[p] = s->curpos - s->hash[h]; //Knuth propably made sure that this is < memsize
+    s->pos[p + 1] = s->curpos - s->source;
+    for (int i = 0; i < n; ++i) s->pos[p + 2 + i] = config[i];
+    s->hash[h] = s->curpos;
+    s->curpos += n + 2;
+    if (++s->newconfigs == 1) {
+        print_config(config, n);
+    }
+    if (s->curpos > s->maxpos) {
+        errx(1, "Not enough memory to solve this puzzle.\n");
+    }
+    if (h == s->goalhash) {
+        for (int i = 0; i < n; ++i) if (config[i] != s->goal[i]) return 0;
+        return -1;
+    }
+    return 0;
+}
+
 void test_pack_unpack(struct board *board, struct board *aboard) {
     uint32_t config[PACK_MAXSIZE];
     uint32_t aconfig[PACK_MAXSIZE];
@@ -292,4 +352,13 @@ offsets_done:
     for (int i = 0; i < MAX_PIECES; ++i) 
         if (balance[i]) 
             errx(1, "Wrong number of pieces in the stopping configuration!\n");
+    
+    struct solver *solver = malloc(sizeof(struct solver));
+    pack(&board, solver->start);
+    int n = pack(&aboard, solver->goal);
+    for (int i = 0; i < n; ++i) {
+        solver->goalhash ^= hashcode(solver->goal[i]);
+    }
+    solver->goalhash &= HASH_SIZE - 1;
+
 }
