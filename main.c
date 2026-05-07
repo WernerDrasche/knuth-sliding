@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <setjmp.h>
 #include <string.h>
+#include <getopt.h>
 
 #include "stb_ds.h"
 
@@ -15,8 +16,6 @@ struct dmap {
     uint64_t key;
 };
 struct dmap *debug = NULL;
-
-#define VERBOSE 1
 
 #define BOARD_MAXCELLS 256 //needs to be power of 2
 #define PACK_MAXSIZE (BOARD_MAXCELLS / 8)
@@ -32,6 +31,8 @@ struct dmap *debug = NULL;
 #define cell(j, k) (board->cells[board->descr->ul + (j) * board->descr->width + (k)])
 #define hashcode(x) (x) //TODO:
 
+int style = 1;
+bool verbose = false;
 jmp_buf success_point;
 char scratchbuf[1024];
 
@@ -55,6 +56,7 @@ struct board {
 
 //has to be on heap
 struct solver {
+    int delta[4];
     uint32_t start[PACK_MAXSIZE];
     uint32_t goal[PACK_MAXSIZE];
     uint32_t goalhash;
@@ -66,6 +68,7 @@ struct solver {
     uint64_t newconfigs;
     uint64_t maxpos;
     uint64_t milestone[MAXMOVES];
+    uint32_t shortcut;
 };
 
 static inline void boardover(void) {
@@ -217,13 +220,14 @@ int unpack(struct board *board, uint32_t from[PACK_MAXSIZE]) {
 }
 
 void print_config(uint32_t config[], int n) {
-    register int j,t;
+    int j,t;
     for(j= 0;j<n-1;j++)printf("%08x",config[j]);
     for(t= config[n-1],j= 8;(t&0xf)==0;j--)t>>= 4;
     printf("%0*x",j,t);
 }
 
-void hashin(struct board *board, struct solver *s) {
+//returns 1 if DFS should be continued else 0
+bool hashin(struct board *board, struct solver *s, bool trick) {
     static uint32_t config[PACK_MAXSIZE];
     int n = pack(board, config);
     uint32_t h = hashcode(config[0]);
@@ -236,8 +240,16 @@ void hashin(struct board *board, struct solver *s) {
                 p = (p - s->pos[p]) & (MEM_SIZE - 1))
         {
             for (int i = 0; i < n; ++i) if (config[i] != s->pos[p + 2 + i]) goto nope;
-            return;
-nope:;
+            if (trick) {
+                //only consider searching further if distance is d
+                if (bound < s->shortcut) return false;
+                uint32_t source = (p - s->source) & (MEM_SIZE - 1);
+                if (s->pos[p + 1] == source) return false;
+                s->pos[p + 1] = source;
+                return true;
+            }
+            return false;
+nope:
             bound -= s->pos[p];
         }
     }
@@ -247,7 +259,7 @@ nope:;
     for (int i = 0; i < n; ++i) s->pos[p + 2 + i] = config[i];
     s->hash[h] = s->curpos;
     s->curpos += n + 2;
-    if (++s->newconfigs == 1 || VERBOSE) {
+    if (++s->newconfigs == 1 || verbose) {
         print_config(config, n);
         putc('\n', stdout);
     }
@@ -255,8 +267,9 @@ nope:;
         errx(1, "Not enough memory to solve this puzzle.\n");
     }
     if (h == s->goalhash) {
-        for (int i = 0; i < n; ++i) if (config[i] != s->goal[i]) return;
-        longjmp(success_point, 1);
+        bool equal = true;
+        for (int i = 0; i < n && equal; equal = config[i] == s->goal[i], ++i);
+        if (equal) longjmp(success_point, 1);
     }
     //TODO: this is only for debugging
     if (hmgetp_null(debug, *(uint64_t *)config)) {
@@ -266,6 +279,7 @@ nope:;
         exit(EXIT_FAILURE);
     }
     hmputs(debug, (struct dmap){*(uint64_t *)config});
+    return trick;
 }
 
 void move(struct board *board, struct solver *solver, int k, int del, int delo) {
@@ -279,9 +293,13 @@ void move(struct board *board, struct solver *solver, int k, int del, int delo) 
         cells[i + off[j]] = 0;
         if (!off[j]) break;
     }
+    bool illegal = false;
     //check if move possible
     for (int j = start; ;++j) {
-        if (cells[i + off[j] + del]) goto illegal;
+        if (cells[i + off[j] + del]) {
+            illegal = true;
+            goto illegal;
+        }
         if (!off[j]) break;
     }
     //shift piece
@@ -289,24 +307,25 @@ void move(struct board *board, struct solver *solver, int k, int del, int delo) 
         cells[i + off[j] + del] = k;
         if (!off[j]) break;
     }
-    hashin(board, solver);
-    //TODO: different styles (for now only style == 1)
+    bool continue_dfs = hashin(board, solver, style == 2);
     //unmove piece
     for (int j = start; ;++j) {
         cells[i + off[j] + del] = 0;
         if (!off[j]) break;
     }
+illegal:
     for (int j = start; ;++j) {
         cells[i + off[j]] = k;
         if (!off[j]) break;
     }
-    move(board, solver, k, del + delo, delo);
-    return;
-illegal:
-    //restore piece
-    for (int j = start; ;++j) {
-        cells[i + off[j]] = k;
-        if (!off[j]) break;
+    if (illegal || (!continue_dfs && style != 1)) return;
+    if (style == 1) move(board, solver, k, del + delo, delo);
+    else {
+        for (int d = 0; d < 4; ++d) {
+            int new_del = solver->delta[d];
+            if (new_del == -delo) continue;
+            move(board, solver, k, del + new_del, new_del);
+        }
     }
 }
 
@@ -318,13 +337,18 @@ void solve(struct solver *s, struct board *b) {
     s->curpos = s->milestone[0] = s->cutoff = 1;
     s->source = s->newconfigs = 0;
     puts("*** Distance 0:");
-    hashin(b, s);
-    int delta[] = {1, -1, b->descr->width, -b->descr->width};
+    hashin(b, s, false);
+    int *delta = s->delta;
+    delta[0] = 1;
+    delta[1] = -1;
+    delta[2] = b->descr->width;
+    delta[3] = -b->descr->width;
     for (int d = 1; d < MAXMOVES; ++d) {
         printf("*** Distance %d:\n", d);
         s->milestone[d] = s->curpos;
         s->newconfigs = 0;
         if (d > 1) s->cutoff = s->milestone[d - 2];
+        s->shortcut = s->curpos - s->cutoff;
         s->maxpos = s->cutoff + MEM_SIZE;
         unsigned j;
         for (s->source = s->milestone[d - 1];
@@ -333,7 +357,7 @@ void solve(struct solver *s, struct board *b) {
         {
             uint32_t *srcconf = &s->pos[(s->source & (MEM_SIZE - 1)) + 2];
             j = unpack(b, srcconf) + 2;
-            if (VERBOSE) {
+            if (verbose) {
                 printf("* Exploring ");
                 print_config(srcconf, j - 2);
                 putc('\n', stdout);
@@ -374,7 +398,43 @@ void test_pack_unpack(struct board *board, struct board *aboard) {
     print_board(aboard);
 }
 
+void print_usage_exit(void) {
+    errx(1, "Usage: [--verbose] [--help] [--style 1..5]");
+}
+
+void get_cmdline_opts(int argc, char *argv[]) {
+    struct option options[] = {
+        {.name = "verbose", .val = 'v'},
+        {.name = "help", .val = 'h'},
+        {.name = "style", .val = 's', .has_arg = required_argument},
+        {0},
+    };
+    int opt;
+    while ((opt = getopt_long(argc, argv, "vhs:", options, NULL)) != -1) {
+        switch (opt) {
+            case 'v':
+                verbose = true;
+                break;
+            case 'h': 
+                //TODO:
+                puts("This should be a help message");
+                exit(EXIT_SUCCESS);
+                break;
+            case 's':
+                style = atoi(optarg);
+                if (style < 1 || style > 2) {
+                    errx(1, "Invalid style!\n");
+                }
+                break;
+            default:
+                print_usage_exit();
+        }
+    }
+    if (optind < argc) print_usage_exit();
+}
+
 int main(int argc, char *argv[]) {
+    get_cmdline_opts(argc, argv);
     fgets(scratchbuf, sizeof(scratchbuf), stdin);
     struct board_descr descr;
     if (sscanf(scratchbuf, "%d x %d", &descr.rows, &descr.cols) != 2
@@ -464,7 +524,8 @@ offsets_done:
         if (balance[i]) 
             errx(1, "Wrong number of pieces in the stopping configuration!\n");
     
-    struct solver *solver = malloc(sizeof(struct solver));
+    //struct solver *solver = malloc(sizeof(struct solver));
+    struct solver *solver = calloc(1, sizeof(struct solver));
     pack(&board, solver->start);
     int n = pack(&aboard, solver->goal);
     solver->goalhash = 0;
