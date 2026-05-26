@@ -22,8 +22,8 @@ struct dmap *debug = NULL;
 #define BOARD_SIZE (BOARD_MAXCELLS * 3 + 2)
 #define MAX_PIECES 16
 #define HASH_SIZE (1 << 13) //needs to be power of 2
-//#define MEM_SIZE (1 << 25)
-#define MEM_SIZE (2048)
+#define MEM_SIZE (1 << 30)
+//#define MEM_SIZE (1 << 13)
 #define MAXMOVES 1024
 
 #define BOUNDARY 999999
@@ -34,6 +34,7 @@ struct dmap *debug = NULL;
 
 int style = 0;
 bool verbose = false;
+bool alt_mode = false;
 jmp_buf success_point;
 char scratchbuf[1024];
 
@@ -43,16 +44,18 @@ struct board_descr {
     int width;
     int ul;
     int lr;
-    int bcount; //number of blocks
     int off[BOARD_MAXCELLS]; //piece block descriptions by offsets
     int offstart[MAX_PIECES]; //start of piece in offset array
+    bool alt_empty[MAX_PIECES];
 };
 
 struct board {
     struct board_descr *descr;
     int cells[BOARD_SIZE];
     int piece[BOARD_MAXCELLS]; //piece names
+    int alt_piece[BOARD_MAXCELLS]; //piece names with empty pieces
     int place[BOARD_MAXCELLS]; //top-left position of block
+    int bcount; //number of blocks
 };
 
 struct supermove_board {
@@ -69,7 +72,10 @@ struct supermove_board {
 struct solver {
     int delta[4];
     uint32_t start[PACK_MAXSIZE];
+    unsigned goallen;
     uint32_t goal[PACK_MAXSIZE];
+    int alt_goalcells[BOARD_SIZE];
+    int alt_goalsel[BOARD_MAXCELLS + 1];
     uint32_t goalhash;
     uint64_t hash[HASH_SIZE];
     uint32_t pos[MEM_SIZE + PACK_MAXSIZE + 1]; //currently known config packets
@@ -80,6 +86,7 @@ struct solver {
     uint64_t maxpos;
     uint64_t milestone[MAXMOVES];
     uint32_t shortcut;
+    int distance;
 };
 
 static inline void boardover(void) {
@@ -88,6 +95,7 @@ static inline void boardover(void) {
 
 int fill_board(struct board *b, const char *layout) {
     struct board_descr *descr = b->descr;
+    bool *alt_empty = descr->alt_empty;
     for (int i = 0; i < descr->ul; ++i)
         b->cells[i] = BOUNDARY;
     for (int i = descr->ul; i <= descr->lr; ++i)
@@ -97,6 +105,7 @@ int fill_board(struct board *b, const char *layout) {
     for (int i = descr->lr + 1; i <= descr->lr + descr->width; ++i)
         b->cells[i] = BOUNDARY;
     b->piece[0] = 0;
+    b->alt_piece[0] = 0;
     char c;
     int conflicts, bcount;
     conflicts = bcount = 0;
@@ -112,6 +121,7 @@ int fill_board(struct board *b, const char *layout) {
         if (t) {
             ++bcount;
             b->piece[bcount] = t;
+            b->alt_piece[bcount] = alt_empty[t] ? 0 : t;
             b->place[bcount] = i;
             b->cells[i] = bcount;
             for (int k = descr->offstart[t]; descr->off[k]; ++k) {
@@ -126,7 +136,7 @@ int fill_board(struct board *b, const char *layout) {
     }
     if (bcount == 0) return -3;
     for (; i <= descr->lr; ++i) if (b->cells[i] < 0) b->cells[i] = 0;
-    descr->bcount = bcount;
+    b->bcount = bcount;
     return conflicts;
 }
 
@@ -174,9 +184,10 @@ int pack(struct board *b, uint32_t dest[PACK_MAXSIZE]) {
     uint32_t acc = 0;
     int shift = 28;
     int bcount, i, j;
-    for (j = 0, i = b->descr->ul, bcount = b->descr->bcount; bcount; ++i) {
-        if (b->cells[i] >= OBSTACLE || xcells[i]) continue;
-        int t = b->piece[b->cells[i]];
+    for (j = 0, i = b->descr->ul, bcount = b->bcount; bcount; ++i) {
+        int cell = b->cells[i];
+        if (cell >= OBSTACLE || xcells[i]) continue;
+        int t = b->piece[cell];
         if (t) {
             --bcount;
             acc += t << shift;
@@ -197,11 +208,12 @@ int pack(struct board *b, uint32_t dest[PACK_MAXSIZE]) {
 
 int unpack(struct board *b, uint32_t from[PACK_MAXSIZE]) {
     int *off = b->descr->off;
+    bool *alt_empty = b->descr->alt_empty;
     int xcells[BOARD_SIZE] = {0};
     uint32_t acc = 0;
     int shift = 0;
     int bcount, i, j;
-    for (j = 0, i = b->descr->ul, bcount = b->descr->bcount; bcount; ++i) {
+    for (j = 0, i = b->descr->ul, bcount = b->bcount; bcount; ++i) {
         if (b->cells[i] >= OBSTACLE || xcells[i]) continue;
         if (!shift) {
             acc = from[j++];
@@ -213,6 +225,7 @@ int unpack(struct board *b, uint32_t from[PACK_MAXSIZE]) {
         if (t) {
             b->cells[i] = bcount;
             b->piece[bcount] = t;
+            b->alt_piece[bcount] = alt_empty[t] ? 0 : t;
             b->place[bcount] = i;
             int offset;
             for (int k = b->descr->offstart[t]; (offset = off[k]); ++k) {
@@ -227,6 +240,8 @@ int unpack(struct board *b, uint32_t from[PACK_MAXSIZE]) {
     for (; i <= b->descr->lr; ++i) 
         if (b->cells[i] < OBSTACLE && !xcells[i])
             b->cells[i] = 0;
+    b->piece[0] = 0;
+    b->alt_piece[0] = 0;
     return j;
 }
 
@@ -270,6 +285,10 @@ nope:
     for (int i = 0; i < n; ++i) s->pos[p + 2 + i] = config[i];
     s->hash[h] = s->curpos;
     s->curpos += n + 2;
+
+    //TODO: debug remove this
+    if (s->curpos >= MEM_SIZE) err(1, "curpos > memsize");
+
     ++s->newconfigs;
     if (verbose) {
         print_config(config, n);
@@ -278,19 +297,34 @@ nope:
     if (s->curpos > s->maxpos) {
         errx(1, "Not enough memory to solve this puzzle.\n");
     }
-    if (h == s->goalhash) {
+    if (n == s->goallen) {
+        if (!alt_mode && h == s->goalhash) {
+        } else if (alt_mode) {
+        }
+    }
+    if (!alt_mode) {
+        if (h == s->goalhash && n == s->goallen) {
+            bool equal = true;
+            for (int i = 0; i < n && equal; equal = config[i] == s->goal[i], ++i);
+            if (equal) longjmp(success_point, 1);
+        }
+    } else {
         bool equal = true;
-        for (int i = 0; i < n && equal; equal = config[i] == s->goal[i], ++i);
+        int sel, i = 0;
+        while (equal && (sel = s->alt_goalsel[i++])) {
+            int k = b->cells[sel];
+            equal &= s->alt_goalcells[sel] == b->alt_piece[k];
+        }
         if (equal) longjmp(success_point, 1);
     }
     //TODO: this is only for debugging
-    if (hmgetp_null(debug, *(uint64_t *)config)) {
-        printf("\n\nERROR: inserted config twice!\n");
-        print_config(config, n);
-        putc('\n', stdout);
-        exit(EXIT_FAILURE);
-    }
-    hmputs(debug, (struct dmap){*(uint64_t *)config});
+    //if (hmgetp_null(debug, *(uint64_t *)config)) {
+    //    printf("\n\nERROR: inserted config twice!\n");
+    //    print_config(config, n);
+    //    putc('\n', stdout);
+    //    exit(EXIT_FAILURE);
+    //}
+    //hmputs(debug, (struct dmap){*(uint64_t *)config});
     return trick;
 }
 
@@ -390,11 +424,12 @@ void ideals(struct supermove_board *b, struct board *ab, struct solver *s, int d
     static int lstart[BOARD_MAXCELLS];
     static int super[BOARD_MAXCELLS];
 
-    struct board_descr *descr = b->base.descr;
+    int ul = b->base.descr->ul;
+    int bcount = b->base.bcount;
     int *cells = b->base.cells;
-    for (int v = 0; v <= descr->bcount; ++v) b->out[v] = b->in[v] = -1;
-    for (int v = 0; v <= descr->bcount; ++v) {
-        for (int i = b->head[v]; i >= descr->ul; i = b->link[i]) {
+    for (int v = 0; v <= bcount; ++v) b->out[v] = b->in[v] = -1;
+    for (int v = 0; v <= bcount; ++v) {
+        for (int i = b->head[v]; i >= ul; i = b->link[i]) {
             int dest = i - del;
             int u = cells[dest];
             if (u != v && u >= 0 && (b->out[u] < 0 || cells[b->out[u]] != v)) {
@@ -406,7 +441,7 @@ void ideals(struct supermove_board *b, struct board *ab, struct solver *s, int d
         }
     }
 
-    for (int i = 0; i <= descr->bcount; ++i) perm[i] = iperm[i] = i;
+    for (int i = 0; i <= bcount; ++i) perm[i] = iperm[i] = i;
     int lvl = 0; //represents the numbering of each superpiece => 0 is stuck piece
     int eol = 0; //end-of-list in super
     int l;
@@ -434,7 +469,7 @@ excl:
             for (int i = b->head[v]; i >= 0; i = b->link[i])
                 super[eol++] = i;
     }
-    if (top > descr->bcount) {
+    if (top > bcount) {
         if (eol) {
             super[eol] = 0;
             if (decision[0] == 0) supermove(ab, s, super, cells, del, del);
@@ -465,7 +500,7 @@ incl:
             for (int i = b->head[u]; i >= 0; i = b->link[i])
                 super[eol++] = i;
     }
-    if (top > descr->bcount) {
+    if (top > bcount) {
         if (eol) {
             super[eol] = 0;
             if (decision[0] == 0) supermove(ab, s, super, cells, del, del);
@@ -496,6 +531,7 @@ void solve(struct solver *s, struct board *b, struct supermove_board *ab) {
     delta[2] = descr->width;
     delta[3] = -descr->width;
     for (int d = 1; d < MAXMOVES; ++d) {
+        s->distance = d;
         if (verbose) printf("*** Distance %d:\n", d);
         s->milestone[d] = s->curpos;
         s->newconfigs = 0;
@@ -516,11 +552,11 @@ void solve(struct solver *s, struct board *b, struct supermove_board *ab) {
             }
             if (style < 3) {
                 for (int i = 0; i < 4; ++i) 
-                    for (int k = 1; k <= descr->bcount; ++k)
+                    for (int k = 1; k <= b->bcount; ++k)
                         move(b, s, k, delta[i], delta[i]);
                 continue;
             }
-            for (int i = 0; i <= descr->bcount; ++i) ab->head[i] = -1;
+            for (int i = 0; i <= b->bcount; ++i) ab->head[i] = -1;
             for (int i = 0; i <= descr->lr + descr->width; ++i) {
                 int k = b->cells[i];
                 if (k) {
@@ -575,13 +611,17 @@ void get_cmdline_opts(int argc, char *argv[]) {
         {.name = "verbose", .val = 'v'},
         {.name = "help", .val = 'h'},
         {.name = "style", .val = 's', .has_arg = required_argument},
+        {.name = "alternative", .val = 'a'},
         {0},
     };
     int opt;
-    while ((opt = getopt_long(argc, argv, "vhs:", options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "vahs:", options, NULL)) != -1) {
         switch (opt) {
             case 'v':
                 verbose = true;
+                break;
+            case 'a':
+                alt_mode = true;
                 break;
             case 'h': 
                 //TODO:
@@ -647,11 +687,13 @@ int main(int argc, char *argv[]) {
                         if (curo >= BOARD_MAXCELLS) boardover();
                     case '0':
                         ++col; ++offset;
-                        //TODO: we are not validating col?
                         break;
                     case '/':
                         offset += descr.width - col;
                         col = 0;
+                        break;
+                    case 'x':
+                        descr.alt_empty[t] = true;
                         break;
                     case '\n': 
                         goto offsets_done;
@@ -678,11 +720,14 @@ offsets_done:
     }
     aboard->descr = board->descr = &descr;
     puts("Starting configuration:");
-    fill_board_and_print(aboard, scratchbuf);
+    if (!alt_mode) fill_board_and_print(aboard, scratchbuf);
+    else fill_board_and_print(board, scratchbuf);
 
     fgets(scratchbuf, sizeof(scratchbuf), stdin);
-    puts("\nStopping configuration");
-    fill_board_and_print(board, scratchbuf);
+    puts("\nStopping configuration:");
+    if (!alt_mode) fill_board_and_print(board, scratchbuf);
+    else fill_board_and_print(aboard, scratchbuf);
+
     putc('\n', stdout);
 
     int balance[MAX_PIECES] = {0};
@@ -695,29 +740,49 @@ offsets_done:
         }
     }
     for (int i = 0; i < MAX_PIECES; ++i) 
-        if (balance[i]) 
+        if (balance[i] && 
+                (!alt_mode || (i != 0 && balance[i] > 0 && !descr.alt_empty[i]))) 
             errx(1, "Wrong number of pieces in the stopping configuration!\n");
     
     int n = pack(aboard, solver->goal);
+    aboard->bcount = board->bcount; //for alt_mode
+    solver->goallen = n;
     pack(board, solver->start);
     static unsigned d = 0;
+    static int step = 1;
 restart:
-    solver->goalhash = 0;
-    for (int i = 0; i < n; ++i) {
-        solver->goalhash ^= hashcode(solver->goal[i]);
+    if (!alt_mode) {
+        solver->goalhash = 0;
+        for (int i = 0; i < n; ++i) {
+            solver->goalhash ^= hashcode(solver->goal[i]);
+        }
+        solver->goalhash &= HASH_SIZE - 1;
+    } else {
+        step = -1;
+        int s = 0;
+        for (int i = descr.ul; i <= descr.lr; ++i) {
+            int k = aboard->cells[i];
+            if (!k || k >= OBSTACLE) continue;
+            int t = aboard->alt_piece[k];
+            solver->alt_goalsel[s++] = i;
+            solver->alt_goalcells[i] = t;
+        }
+        solver->alt_goalsel[s] = 0;
     }
-    solver->goalhash &= HASH_SIZE - 1;
 
     if (setjmp(success_point)) {
-        printf("SUCCESS!\n\n*** Distance %u:\n", d++);
-        unpack(board, solver->goal);
+        if (alt_mode) {
+            d = solver->distance;
+        }
+        printf("SUCCESS!\n\n*** Distance %u:\n", d);
         print_board(board);
+        d += step;
         uint64_t source = solver->source;
         uint32_t back;
         int64_t bound;
         for (bound = MEM_SIZE - (solver->curpos - source - 1);
                 bound > 0 && source;
-                bound -= back, ++d)
+                bound -= back, d += step)
         {
             uint32_t p = source & (MEM_SIZE - 1);
             unpack(board, &solver->pos[p + 2]);
@@ -731,7 +796,9 @@ restart:
         }
         printf("\nUnfortunately I've forgotten how to get to distance %d,\n\
 so I'll have to reconstruct that part.\n", d);
-        pack(board, solver->goal);
+        d -= step;
+        alt_mode = false;
+        solver->goallen = pack(board, solver->goal);
         unpack(board, solver->start);
         hmfree(debug);
         debug = NULL;
