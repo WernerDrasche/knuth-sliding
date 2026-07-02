@@ -1,5 +1,3 @@
-#define STB_DS_IMPLEMENTATION
-
 #include <stdio.h>
 #include <err.h>
 #include <stdbool.h>
@@ -9,8 +7,6 @@
 #include <setjmp.h>
 #include <string.h>
 #include <getopt.h>
-
-#include "stb_ds.h"
 
 struct dmap {
     uint64_t key;
@@ -312,14 +308,6 @@ nope:
         }
         if (equal) longjmp(success_point, 1);
     }
-    //TODO: this is only for debugging
-    //if (hmgetp_null(debug, *(uint64_t *)config)) {
-    //    printf("\n\nERROR: inserted config twice!\n");
-    //    print_config(config, n);
-    //    putc('\n', stdout);
-    //    exit(EXIT_FAILURE);
-    //}
-    //hmputs(debug, (struct dmap){*(uint64_t *)config});
     return trick;
 }
 
@@ -795,8 +783,6 @@ so I'll have to reconstruct that part.\n", d);
         alt_mode = false;
         solver->goallen = pack(board, solver->goal);
         unpack(board, solver->start);
-        //hmfree(debug);
-        //debug = NULL;
         goto restart;
 }
 
