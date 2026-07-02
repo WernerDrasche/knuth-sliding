@@ -297,11 +297,6 @@ nope:
     if (s->curpos > s->maxpos) {
         errx(1, "Not enough memory to solve this puzzle.\n");
     }
-    if (n == s->goallen) {
-        if (!alt_mode && h == s->goalhash) {
-        } else if (alt_mode) {
-        }
-    }
     if (!alt_mode) {
         if (h == s->goalhash && n == s->goallen) {
             bool equal = true;
@@ -800,8 +795,8 @@ so I'll have to reconstruct that part.\n", d);
         alt_mode = false;
         solver->goallen = pack(board, solver->goal);
         unpack(board, solver->start);
-        hmfree(debug);
-        debug = NULL;
+        //hmfree(debug);
+        //debug = NULL;
         goto restart;
 }
 
