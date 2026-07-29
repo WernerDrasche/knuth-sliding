@@ -276,14 +276,15 @@ nope:
         }
     }
     uint32_t p = s->curpos & (MEM_SIZE - 1);
-    s->pos[p] = s->curpos - s->hash[h]; //Knuth propably made sure that this is < memsize
+    uint64_t diff = s->curpos - s->hash[h];
+    s->pos[p] = diff <= MEM_SIZE ? diff : 0;
     s->pos[p + 1] = s->curpos - s->source;
     for (int i = 0; i < n; ++i) s->pos[p + 2 + i] = config[i];
     s->hash[h] = s->curpos;
     s->curpos += n + 2;
 
     //TODO: debug remove this
-    if (s->curpos >= MEM_SIZE) err(1, "curpos > memsize");
+    //if (s->curpos >= MEM_SIZE) err(1, "curpos > memsize");
 
     ++s->newconfigs;
     if (verbose) {
